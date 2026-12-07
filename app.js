@@ -114,6 +114,34 @@ let selectedId = null;
 let meLatLng = null;
 const photoUrls = new Map();
 
+/* ---------------- Subthemes ----------------
+   {id, cat, name, created, upd} – kept on the phone (localStorage) and synced inside data.json.
+   An objective may carry t.sub = subtheme id; older objectives simply have none. */
+let subs = store.get('subs', []);
+const subsOf = cat => subs.filter(s => s.cat === cat).sort((a, b) => a.created - b.created);
+const subById = id => subs.find(s => s.id === id);
+const subName = t => { const s = t.sub && subById(t.sub); return s && s.cat === t.cat ? s.name : ''; };
+const catLabel = t => CATS[t.cat].name + (subName(t) ? ' · ' + esc(subName(t)) : '');
+function saveSubs(){ store.set('subs', subs); }
+function putSub(s){ s.upd = Date.now(); if (!subs.includes(s)) subs.push(s); saveSubs(); Backup.dirty(); }
+function delSub(s){
+  subs = subs.filter(x => x !== s); saveSubs();
+  const t = Backup.tomb(); t.subs[s.id] = Date.now(); store.set('sync-tomb', t);
+  Backup.dirty();
+}
+// optional subtheme chips for create / edit / archive entry
+function subChips(cat, selId){
+  const list = subsOf(cat);
+  if (!list.length) return '';
+  return `<label class="f">Subtheme (optional)</label><div class="subchips">${list.map(s => `<button type="button" class="subchip ${s.id === selId ? 'on' : ''}" data-sub="${s.id}">${esc(s.name)}</button>`).join('')}</div>`;
+}
+function bindSubChips(b, o){
+  b.querySelectorAll('.subchip').forEach(x => x.onclick = () => {
+    if (o.sub === x.dataset.sub) delete o.sub; else o.sub = x.dataset.sub;
+    b.querySelectorAll('.subchip').forEach(y => y.classList.toggle('on', y.dataset.sub === o.sub));
+  });
+}
+
 async function photoUrl(id){
   if (!id) return null;
   if (photoUrls.has(id)) return photoUrls.get(id);
@@ -298,37 +326,92 @@ function togglePlace(p, n){
   render();
 }
 map.on('zoomend', () => { if (openPlaceId) render(); });
-map.on('click', () => { if (openPlaceId && !pickCb){ openPlaceId = null; render(); } });
+map.on('click', () => {
+  if (pickCb) return;
+  if (modeOpen){ modeOpen = false; selectedId = null; openPlaceId = null; render(); return; }
+  if (openPlaceId){ openPlaceId = null; render(); }
+});
 
 /* ---------------- Mode bar ---------------- */
+// tap an icon = select it (white stroke draws round the lower half),
+// tap it again = stroke closes the full circle and the list panel opens to its left
+let modeOpen = false, panelSub = '';
+const RING = '<svg class="ring" viewBox="0 0 40 40" aria-hidden="true"><circle class="r1" cx="20" cy="20" r="18.5" pathLength="100" transform="rotate(90 20 20)"/><circle class="r2" cx="20" cy="20" r="18.5" pathLength="100" transform="translate(40 0) scale(-1 1) rotate(90 20 20)"/></svg>';
 function renderModes(){
-  const counts = {};
-  active().forEach(t => counts[t.cat] = (counts[t.cat] || 0) + 1);
-  const all = active().length;
-  let h = `<button class="mode all ${mode === 'all' ? 'on' : ''}" data-m="all" aria-label="All"><span class="ic"></span><span class="n">${all || ''}</span></button>`;
-  for (const k in CATS){
-    h += `<button class="mode ${mode === k ? 'on' : ''}" data-m="${k}" style="--c:${CATS[k].color}" aria-label="${CATS[k].name}"><span class="ic">${CATS[k].icon}</span><span class="n">${counts[k] || ''}</span></button>`;
+  const bar = $('#modebar');
+  if (!bar.children.length){
+    // built once, so the stroke can animate between states
+    let h = `<button class="mode all" data-m="all" aria-label="All"><span class="ic"></span>${RING}<span class="n"></span></button>`;
+    for (const k in CATS) h += `<button class="mode" data-m="${k}" style="--c:${CATS[k].color}" aria-label="${CATS[k].name}"><span class="ic">${CATS[k].icon}</span>${RING}<span class="n"></span></button>`;
+    bar.innerHTML = h;
   }
-  $('#modebar').innerHTML = h;
+  const counts = {all:active().length};
+  active().forEach(t => counts[t.cat] = (counts[t.cat] || 0) + 1);
+  bar.querySelectorAll('.mode').forEach(b => {
+    const m = b.dataset.m;
+    b.classList.toggle('on', m === mode);
+    b.classList.toggle('open', m === mode && modeOpen);
+    b.querySelector('.n').textContent = counts[m] || '';
+  });
   $('#modeName').textContent = mode === 'all' ? 'All' : CATS[mode].name;
   const n = visible().length;
   $('#modeCount').textContent = n ? `${n} active` : 'Nothing here — add one';
+  renderPanel();
 }
 $('#modebar').addEventListener('click', e => {
   const b = e.target.closest('.mode');
   if (!b) return;
-  mode = (b.dataset.m === mode && mode !== 'all') ? 'all' : b.dataset.m;
-  store.set('mode', mode);
-  render();
-  const pts = visible().map(t => t.steps[t.cur]).filter(Boolean).map(s => [s.lat, s.lng]);
-  if (pts.length > 1) map.flyToBounds(pts, {padding:[80, 90], maxZoom:15, duration:.8});
-  else if (pts.length === 1) map.flyTo(pts[0], Math.max(map.getZoom(), 14), {duration:.8});
+  if (b.dataset.m !== mode){
+    mode = b.dataset.m; store.set('mode', mode);
+    modeOpen = false; panelSub = '';
+    render();
+  } else {
+    modeOpen = !modeOpen; panelSub = '';
+    renderModes();
+  }
 });
+function closePanel(){ if (modeOpen){ modeOpen = false; renderModes(); } }
+
+// the list panel: subtheme titles on top, then the objectives of this topic (newest first)
+function renderPanel(){
+  const el = $('#modepanel');
+  if (!modeOpen || document.body.classList.contains('picking')){ el.classList.remove('show'); return; }
+  const r = $('#modebar').getBoundingClientRect();
+  el.style.right = `${window.innerWidth - r.left + 3}px`;
+  el.style.top = `${r.top + r.height * .025}px`;
+  el.style.height = `${r.height * .95}px`;
+  const list = mode === 'all' ? [] : subsOf(mode);
+  if (panelSub && !list.some(s => s.id === panelSub)) panelSub = '';
+  const items = visible().filter(t => !panelSub || t.sub === panelSub).sort((a, b) => b.created - a.created);
+  el.innerHTML = `
+    <div class="mp-title">${mode === 'all' ? 'all' : CATS[mode].name}</div>
+    ${list.length ? `<div class="mp-subs">${list.map(s => `<button class="mp-sub ${s.id === panelSub ? 'on' : ''}" data-s="${s.id}">${esc(s.name)}</button>`).join('')}</div>` : ''}
+    <div class="mp-rule"></div>
+    <div class="mp-list">${items.length ? items.map(t => `
+      <button class="mp-item ${t.id === selectedId ? 'on' : ''}" data-id="${t.id}" style="--c:${CATS[t.cat].color}">
+        ${mode === 'all' ? '<span class="dot"></span>' : ''}<span class="t">${esc(t.title)}</span>${t.due ? `<span class="clk due-${dueState(t)}">⏰</span>` : ''}
+      </button>`).join('') : `<div class="mp-empty">${panelSub ? 'nothing in this subtheme' : 'no objectives'}</div>`}</div>`;
+  el.classList.add('show');
+  el.querySelectorAll('.mp-sub').forEach(x => x.onclick = () => { panelSub = panelSub === x.dataset.s ? '' : x.dataset.s; renderPanel(); });
+  el.querySelectorAll('.mp-item').forEach(x => x.onclick = () => showOnMap(x.dataset.id));
+}
+// only here does the map move: fly to the objective, centred in the part of the map the panel leaves free
+function showOnMap(id){
+  const t = tasks.find(x => x.id === id); if (!t) return;
+  const s = t.steps[t.cur]; if (!s) return;
+  const p = s.placeId && placeById(s.placeId);
+  openPlaceId = p ? p.id : null;
+  selectedId = id; render();
+  const z = Math.max(map.getZoom(), 15), free = $('#modepanel').getBoundingClientRect().left;
+  const pt = map.project([s.lat, s.lng], z).add([(window.innerWidth - free) / 2, 0]);
+  map.flyTo(map.unproject(pt, z), z, {duration:.7});
+}
 
 /* ---------------- Sheet ---------------- */
 const sheet = $('#sheet'), scrim = $('#scrim');
 let onSheetClose = null;
 function openSheet(html, mount, onClose){
+  closePanel();
   $('#sheetBody').innerHTML = html;
   sheet.scrollTop = 0;
   scrim.hidden = false;
@@ -507,6 +590,7 @@ function sheetDetails(){
   openSheet(`
     <div class="kicker" style="--c:${c.color}">${c.name}</div>
     <div class="h">Objective details</div>
+    ${subChips(draft.cat, draft.sub)}
     <label class="f">Title</label>
     <input class="inp" id="dTitle" maxlength="80" placeholder="..." value="${esc(draft.title)}">
     <label class="f">Description</label>
@@ -518,6 +602,7 @@ function sheetDetails(){
   b => {
     const title = b.querySelector('#dTitle'), multi = b.querySelector('#dMulti'), next = b.querySelector('#dNext');
     const readTime = bindTime(b, draft);
+    bindSubChips(b, draft);
     b.querySelector('#dBack').addEventListener('click', readTime);
     next.addEventListener('click', readTime);
     const upd = () => { next.disabled = !title.value.trim(); next.textContent = multi.checked ? 'Next · Add steps' : 'Next · Set place'; };
@@ -718,7 +803,7 @@ function openMission(id){
         <span class="t"><b>${esc(x.title)}</b><small>${i < t.cur ? 'Done ' + fmtDT(x.doneAt) : esc(x.place || '')}</small></span>
       </div>`).join('') + `</div>` : '';
   openSheet(`
-    <div class="mission-head">${blip(t.cat, 'big')}<div><div class="kicker" style="--c:${c.color}">${c.name}${multi ? ` · Step ${t.cur + 1} of ${t.steps.length}` : ''}</div><div class="h">${esc(t.title)}</div></div></div>
+    <div class="mission-head">${blip(t.cat, 'big')}<div><div class="kicker" style="--c:${c.color}">${catLabel(t)}${multi ? ` · Step ${t.cur + 1} of ${t.steps.length}` : ''}</div><div class="h">${esc(t.title)}</div></div></div>
     <div class="meta">${t.due ? `<span class="chip due-${dueState(t)}">⏰ ${dueLabel(t.due)}</span>` : ''}${t.repeat ? `<span class="chip">🔁 ${repeatName(t.repeat.every)}</span>` : ''}<span class="chip">Started ${fmtDate(t.created)}</span>${meLatLng ? `<span class="chip">${distTo(s)} away</span>` : ''}</div>
     ${t.desc ? `<div class="desc">${esc(t.desc)}</div>` : ''}
     <div class="objective" style="--c:${c.color}">
@@ -761,6 +846,7 @@ function sheetEdit(t){
   const c = CATS[t.cat], s = t.steps[t.cur];
   openSheet(`
     <div class="kicker" style="--c:${c.color}">${c.name}</div><div class="h">Edit objective</div>
+    ${subChips(t.cat, subName(t) ? t.sub : '')}
     <label class="f">Title</label><input class="inp" id="xTitle" maxlength="80" value="${esc(t.title)}">
     <label class="f">Description</label><textarea class="inp" id="xDesc" rows="3">${esc(t.desc)}</textarea>
     <label class="f">Current step</label><input class="inp" id="xStep" maxlength="80" value="${esc(s.title)}">
@@ -771,8 +857,11 @@ function sheetEdit(t){
     <button class="btn ghost block" id="xBack">Back</button>`,
   b => {
     const readTime = bindTime(b, t), oldDue = t.due, oldAlerts = String(t.alerts) + JSON.stringify(t.repeat || '');
+    const subSel = {}; if (subName(t)) subSel.sub = t.sub;
+    bindSubChips(b, subSel);
     const commit = async () => {
       readTime();
+      if (subSel.sub) t.sub = subSel.sub; else delete t.sub;
       t.title = b.querySelector('#xTitle').value.trim() || t.title;
       t.desc = b.querySelector('#xDesc').value.trim();
       s.title = b.querySelector('#xStep').value.trim() || s.title;
@@ -1016,11 +1105,13 @@ $('#archAdd').onclick = () => sheetArchiveEntry();
 // manual archive entry: same "capture the moment" flow, without an objective
 function sheetArchiveEntry(){
   let cat = null; pendingPhoto = null;
+  const subSel = {};
   openSheet(`
     <div class="kicker">Archive</div>
     <div class="h">New entry</div>
     <div class="sub">Capture the moment for your archive.</div>
     <div class="catgrid">${Object.keys(CATS).map(k => `<button class="cat" data-k="${k}" style="--c:${CATS[k].color}"><span class="ic">${CATS[k].icon}</span><b>${CATS[k].name}</b></button>`).join('')}</div>
+    <div id="eSubBox"></div>
     <label class="f">Title</label>
     <input class="inp" id="eTitle" maxlength="80" placeholder="What happened?">
     <button class="photo-prev" id="cPhoto">📷 Tap to take a photo</button>
@@ -1035,6 +1126,8 @@ function sheetArchiveEntry(){
     b.querySelectorAll('.cat').forEach(x => x.onclick = () => {
       cat = x.dataset.k;
       b.querySelectorAll('.cat').forEach(y => y.classList.toggle('on', y === x));
+      delete subSel.sub;
+      const box = b.querySelector('#eSubBox'); box.innerHTML = subChips(cat, ''); bindSubChips(box, subSel);
       upd();
     });
     const prev = b.querySelector('#cPhoto');
@@ -1056,6 +1149,7 @@ function sheetArchiveEntry(){
       if (pendingPhoto){ s.photoId = uid(); await DB.put('photos', pendingPhoto, s.photoId); }
       if (meLatLng){ s.lat = meLatLng[0]; s.lng = meLatLng[1]; }
       const t = {id:uid(), cat, title:s.title, desc:'', created:now, doneAt:now, status:'done', manual:true, cur:1, steps:[s]};
+      if (subSel.sub) t.sub = subSel.sub;
       tasks.push(t); await saveTask(t);
       closeSheet(); renderArchive(); toast('Added to your archive');
     };
@@ -1078,6 +1172,7 @@ async function renderArchive(){
     o.filter === 'entry' ? !!t.manual :
     o.filter === 'photo' ? !!coverId(t) :
     o.filter === 'star' ? !!t.star :
+    o.filter.startsWith('sub:') ? t.sub === o.filter.slice(4) :
     t.cat === o.filter);
   // sort
   const byDate = (a, b) => b.doneAt - a.doneAt;
@@ -1094,6 +1189,7 @@ async function renderArchive(){
     <select class="inp" id="aFilter">
       ${ARCH_SHOW.map(([v, l]) => `<option value="${v}" ${o.filter === v ? 'selected' : ''}>${l}</option>`).join('')}
       <optgroup label="Category">${Object.keys(CATS).map(k => `<option value="${k}" ${o.filter === k ? 'selected' : ''}>${CATS[k].name}</option>`).join('')}</optgroup>
+      ${subs.length ? `<optgroup label="Subtheme">${Object.keys(CATS).flatMap(k => subsOf(k)).map(s => `<option value="sub:${s.id}" ${o.filter === 'sub:' + s.id ? 'selected' : ''}>${CATS[s.cat].name} · ${esc(s.name)}</option>`).join('')}</optgroup>` : ''}
     </select>
     <button class="icon-btn view-toggle" id="aView" aria-label="${o.view === 'list' ? 'Show as cards' : 'Show as list'}">${o.view === 'list'
       ? '<svg viewBox="0 0 24 24"><path d="M3 3h8v8H3zm10 0h8v8h-8zM3 13h8v8H3zm10 0h8v8h-8z"/></svg>'
@@ -1111,13 +1207,13 @@ async function renderArchive(){
     if (o.view === 'list'){
       h += `<button class="arch-row" data-id="${t.id}" style="--c:${c.color}">
         <span class="dot"></span>
-        <span class="t"><b>${t.star ? '<i class="star">★</i> ' : ''}${esc(t.title)}</b><small>${c.name} · ${fmtDT(t.doneAt)}${t.manual ? ' · entry' : ''}</small></span>
+        <span class="t"><b>${t.star ? '<i class="star">★</i> ' : ''}${esc(t.title)}</b><small>${catLabel(t)} · ${fmtDT(t.doneAt)}${t.manual ? ' · entry' : ''}</small></span>
         ${coverId(t) ? '<span class="cam">📷</span>' : ''}
       </button>`;
     } else {
       h += `<button class="arch-card" data-id="${t.id}" style="--c:${c.color}">
         <div class="img" data-cover="${esc(coverId(t) || '')}">${coverId(t) ? '' : blip(t.cat)}</div>
-        <div class="cap"><div class="kicker">${c.name}${t.steps.length > 1 ? ` · ${t.steps.length} steps` : ''}</div><b>${t.star ? '<i class="star">★</i> ' : ''}${esc(t.title)}</b><small>${fmtDT(t.doneAt)}</small></div>
+        <div class="cap"><div class="kicker">${catLabel(t)}${t.steps.length > 1 ? ` · ${t.steps.length} steps` : ''}</div><b>${t.star ? '<i class="star">★</i> ' : ''}${esc(t.title)}</b><small>${fmtDT(t.doneAt)}</small></div>
       </button>`;
     }
   }
@@ -1143,7 +1239,7 @@ async function renderArchiveDetail(id){
   const c = CATS[t.cat];
   const cover = await photoUrl(coverId(t));
   let h = `<div class="hero" style="${cover ? `background-image:url(${cover})` : ''}"><div class="cap" style="--c:${c.color}">
-      <div class="kicker">${c.name} · ${t.manual ? 'Entry' : 'Objective passed'}</div><div class="h">${esc(t.title)}</div></div></div>
+      <div class="kicker">${catLabel(t)} · ${t.manual ? 'Entry' : 'Objective passed'}</div><div class="h">${esc(t.title)}</div></div></div>
     <div class="timeline">
       <div class="meta" style="margin-top:-6px">${t.manual
         ? `<span class="chip">Entered ${fmtDT(t.doneAt)}</span>`
@@ -1185,6 +1281,7 @@ async function renderArchiveDetail(id){
    photos/*.jpg = every photo (uploaded once, kept forever – history is in git)
    The access key stays on this phone only (localStorage), never in backups. */
 const b64utf8 = s => { const u = new TextEncoder().encode(s); let bin = ''; for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(bin); };
+const SYNC_STORES = ['tasks', 'places', 'subs'];
 const Backup = {
   timer:null, busy:false, state:'',
   cfg(){ return store.get('bk-cfg', null); },
@@ -1214,7 +1311,7 @@ const Backup = {
     if (this.state === 'err' || (err && store.get('bk-dirty', false))) return `<span style="color:#ff5a5a">⚠ Sync failed: ${esc(err)}</span>`;
     return last ? `✓ Synced ${fmtDT(last)}` : 'Waiting for first sync';
   },
-  tomb(){ return {tasks:{}, places:{}, ...(store.get('sync-tomb', null) || {})}; },
+  tomb(){ return {tasks:{}, places:{}, subs:{}, ...(store.get('sync-tomb', null) || {})}; },
   // read data.json from the cloud (+ its version id "sha" needed to overwrite it safely)
   async pull(){
     const r = await this.api('contents/data.json');
@@ -1235,13 +1332,13 @@ const Backup = {
   // merge cloud + this phone entry by entry: newer "upd" wins, deletions (tombstones) win over older edits
   async merge(remote){
     const tomb = this.tomb(), rt = remote?.tomb || {};
-    for (const st of ['tasks', 'places']) for (const [id, ts] of Object.entries(rt[st] || {})) tomb[st][id] = Math.max(tomb[st][id] || 0, ts);
+    for (const st of SYNC_STORES) for (const [id, ts] of Object.entries(rt[st] || {})) tomb[st][id] = Math.max(tomb[st][id] || 0, ts);
     const cutoff = Date.now() - 180 * 864e5;   // forget deletions older than ~6 months
-    for (const st of ['tasks', 'places']) for (const id in tomb[st]) if (tomb[st][id] < cutoff) delete tomb[st][id];
+    for (const st of SYNC_STORES) for (const id in tomb[st]) if (tomb[st][id] < cutoff) delete tomb[st][id];
     store.set('sync-tomb', tomb);
     let localNewer = false, cloudApplied = false;
-    for (const st of ['tasks', 'places']){
-      const L = new Map((st === 'tasks' ? tasks : places).map(x => [x.id, x]));
+    for (const st of SYNC_STORES){
+      const L = new Map((st === 'tasks' ? tasks : st === 'places' ? places : subs).map(x => [x.id, x]));
       const R = new Map((remote?.[st] || []).map(x => [x.id, x]));
       const out = [];
       for (const id of new Set([...L.keys(), ...R.keys()])){
@@ -1253,13 +1350,14 @@ const Backup = {
           // update the existing object IN PLACE, so screens that hold a reference keep editing the live entry
           if (win && l){ for (const k of Object.keys(l)) delete l[k]; Object.assign(l, win); win = l; }
           this.applying = true;
-          try { if (win) await DB.put(st, win); else await DB.del(st, id); } finally { this.applying = false; }
+          try { if (st !== 'subs'){ if (win) await DB.put(st, win); else await DB.del(st, id); } } finally { this.applying = false; }
           cloudApplied = true;
         }
         if ((win === l && l && (!r || (l.upd || 0) !== (r.upd || 0))) || (!win && r)) localNewer = true;
         if (win) out.push(win);
       }
       if (st === 'tasks') tasks = out;
+      else if (st === 'subs'){ subs = out; saveSubs(); }
       else { places = out; places.sort((a, b) => (b.hq ? 1 : 0) - (a.hq ? 1 : 0)); }
     }
     return {localNewer, cloudApplied};
@@ -1297,7 +1395,7 @@ const Backup = {
         if (cloudApplied){ render(); if (!$('#archive').hidden) renderArchive(); }
         await this.syncPhotos();
         if (!wasDirty && !localNewer && sha) break;   // nothing new from this phone → no upload
-        const body = JSON.stringify({app:'zh-story', v:3, saved:Date.now(), tasks, places, tomb:this.tomb()}, null, 1);
+        const body = JSON.stringify({app:'zh-story', v:3, saved:Date.now(), tasks, places, subs, tomb:this.tomb()}, null, 1);
         const r = await this.api('contents/data.json', {method:'PUT', body:JSON.stringify({
           message:`sync ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`, content:b64utf8(body), ...(sha ? {sha} : {})})});
         if (r.status === 409 || r.status === 422){ store.set('bk-dirty', true); continue; }   // the other phone wrote meanwhile → merge again
@@ -1398,6 +1496,9 @@ $('#btnMenu').onclick = () => {
     <label class="f">Fixed places</label>
     ${places.map(p => `<button class="list-item" data-place="${p.id}">${placeIcon(p)}<span class="t"><b>${esc(p.name)}</b><small>${esc(p.place || '')}</small></span></button>`).join('')}
     <button class="btn block" id="oAddPlace">+ Add place</button>
+    <label class="f">Subthemes</label>
+    <div class="st-cats">${Object.keys(CATS).map(k => `<button class="st-cat" data-k="${k}" aria-label="${CATS[k].name}">${blip(k)}${subsOf(k).length ? `<span class="n">${subsOf(k).length}</span>` : ''}</button>`).join('')}</div>
+    <div id="stBox"></div>
     <label class="f">Backup</label>
     <button class="list-item" id="oCloud"><span class="t"><b>☁ Cloud sync</b><small id="bkStatus">${Backup.label()}</small></span></button>
     <div class="sub" style="margin:10px 0 4px">Backup file (manual)</div>
@@ -1409,6 +1510,33 @@ $('#btnMenu').onclick = () => {
     b.querySelector('#oLabels').onchange = e => { showLabels = e.target.checked; store.set('labels', showLabels); applyLayer(); };
     b.querySelectorAll('[data-place]').forEach(x => x.onclick = () => sheetPlace(placeById(x.dataset.place)));
     b.querySelector('#oAddPlace').onclick = () => sheetPlace(null);
+    // subthemes: tap a topic icon → its subthemes appear as small chips (tap = rename, ✕ = delete, + = new)
+    const stBox = b.querySelector('#stBox');
+    const drawSubs = k => {
+      b.querySelectorAll('.st-cat').forEach(x => {
+        x.classList.toggle('on', x.dataset.k === k);
+        const n = subsOf(x.dataset.k).length, badge = x.querySelector('.n');
+        if (badge) badge.textContent = n || ''; else if (n) x.insertAdjacentHTML('beforeend', `<span class="n">${n}</span>`);
+      });
+      stBox.innerHTML = `<div class="subchips">${subsOf(k).map(s => `<span class="subchip edit" data-sub="${s.id}"><span class="nm">${esc(s.name)}</span><button class="x" aria-label="Delete">✕</button></span>`).join('')}<button class="subchip add">+ ${CATS[k].name.toLowerCase()} subtheme</button></div>`;
+      stBox.querySelector('.add').onclick = () => {
+        const name = (prompt(`New subtheme for ${CATS[k].name}`) || '').trim().slice(0, 30);
+        if (!name) return;
+        putSub({id:uid(), cat:k, name, created:Date.now()}); drawSubs(k);
+      };
+      stBox.querySelectorAll('.subchip.edit').forEach(el => {
+        const s = subById(el.dataset.sub);
+        el.querySelector('.nm').onclick = () => {
+          const name = (prompt('Rename subtheme', s.name) || '').trim().slice(0, 30);
+          if (name && name !== s.name){ s.name = name; putSub(s); drawSubs(k); render(); }
+        };
+        el.querySelector('.x').onclick = () => {
+          if (!confirm(`Delete the subtheme "${s.name}"? Its objectives stay, just without a subtheme.`)) return;
+          delSub(s); drawSubs(k); render();
+        };
+      });
+    };
+    b.querySelectorAll('.st-cat').forEach(x => x.onclick = () => drawSubs(x.dataset.k));
     b.querySelector('#oCloud').onclick = sheetBackup;
     b.querySelector('#oExport').onclick = exportData;
     b.querySelector('#oImport').onclick = () => { $('#importInput').value = ''; $('#importInput').click(); };
@@ -1470,7 +1598,7 @@ async function exportData(){
   toast('Preparing backup…');
   const photos = {};
   for (const k of await DB.allKeys('photos')) photos[k] = await blobToDataURL(await DB.get('photos', k));
-  const json = JSON.stringify({app:'zh-story', v:1, exported:Date.now(), tasks, places, photos});
+  const json = JSON.stringify({app:'zh-story', v:1, exported:Date.now(), tasks, places, subs, photos});
   const name = `zh-story-backup-${new Date().toISOString().slice(0, 10)}.json`;
   const file = new File([json], name, {type:'application/json'});
   if (navigator.canShare && navigator.canShare({files:[file]})){
@@ -1486,6 +1614,8 @@ $('#importInput').onchange = async e => {
     for (const [k, v] of Object.entries(d.photos || {})) await DB.put('photos', await (await fetch(v)).blob(), k);
     for (const t of d.tasks || []) await DB.put('tasks', t);
     for (const p of d.places || []) await DB.put('places', p);
+    for (const x of d.subs || []){ const i = subs.findIndex(y => y.id === x.id); if (i < 0) subs.push(x); else subs[i] = x; }
+    if (d.subs?.length){ saveSubs(); Backup.dirty(); }
     tasks = await DB.all('tasks');
     places = await DB.all('places');
     closeSheet(); render(); toast(`Imported ${d.tasks.length} objectives`);
