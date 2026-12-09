@@ -1099,7 +1099,9 @@ $('#btnPlan').onclick = sheetPlan;
 
 /* ---------------- Archive ---------------- */
 $('#btnArchive').onclick = () => { $('#archive').hidden = false; renderArchive(); };
-$('#archClose').onclick = () => { $('#archive').hidden = true; };
+// top-left arrow: from an entry back to the archive list, from the list back to the map
+let archDetail = false, archScroll = 0;
+$('#archClose').onclick = () => { if (archDetail) renderArchive(true); else $('#archive').hidden = true; };
 $('#archAdd').onclick = () => sheetArchiveEntry();
 
 // manual archive entry: same "capture the moment" flow, without an objective
@@ -1161,7 +1163,8 @@ const ARCH_SORTS = [['new', 'Newest first'], ['old', 'Oldest first'], ['az', 'Ti
 const ARCH_SHOW = [['', 'Everything'], ['star', '★ Highlights'], ['obj', 'Objectives only'], ['entry', 'Own entries only'], ['photo', 'With photo']];
 function archOpts(){ return {sort:'new', filter:'', view:'cards', ...store.get('arch', {})}; }
 
-async function renderArchive(){
+async function renderArchive(keepScroll = false){
+  archDetail = false;
   const o = archOpts();
   const all = done();
   const counts = {}; all.forEach(t => counts[t.cat] = (counts[t.cat] || 0) + 1);
@@ -1230,7 +1233,7 @@ async function renderArchive(){
     const u = await photoUrl(el.dataset.cover);
     if (u) el.style.backgroundImage = `url(${u})`;
   }
-  $('#archive').scrollTop = 0;
+  $('#archive').scrollTop = keepScroll ? archScroll : 0;
 }
 const coverId = t => [...t.steps].reverse().find(s => s.photoId)?.photoId;
 
@@ -1259,9 +1262,11 @@ async function renderArchiveDetail(id){
   h += `<button class="btn block star-btn ${t.star ? 'on' : ''}" id="adStar">${t.star ? '★ Highlighted' : '☆ Highlight'}</button>`;
   h += `<button class="btn block" id="adBack">Back to archive</button>
         <button class="btn ghost danger block" id="adDel">Delete from archive</button></div>`;
+  if (!archDetail) archScroll = $('#archive').scrollTop;   // remember where you were in the list
+  archDetail = true;
   $('#archBody').innerHTML = h;
   $('#archive').scrollTop = 0;
-  $('#adBack').onclick = renderArchive;
+  $('#adBack').onclick = () => renderArchive(true);
   $('#adStar').onclick = async () => {
     if (t.star) delete t.star; else t.star = true;
     await saveTask(t);
@@ -1392,7 +1397,7 @@ const Backup = {
         store.set('bk-dirty', false);
         const {data, sha} = await this.pull();
         const {localNewer, cloudApplied} = await this.merge(data);
-        if (cloudApplied){ render(); if (!$('#archive').hidden) renderArchive(); }
+        if (cloudApplied){ render(); if (!$('#archive').hidden && !archDetail) { archScroll = $('#archive').scrollTop; renderArchive(true); } }
         await this.syncPhotos();
         if (!wasDirty && !localNewer && sha) break;   // nothing new from this phone → no upload
         const body = JSON.stringify({app:'zh-story', v:3, saved:Date.now(), tasks, places, subs, tomb:this.tomb()}, null, 1);
